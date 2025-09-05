@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="ko" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8"/>
+    <title>KRW 코인 차트 (SSE, 서버집계)</title>
+
+    <!-- 로컬 라이브러리 (순서 유지) -->
+    <script src="/vendor/chart.umd.js"></script>
+    <script src="/vendor/chartjs-adapter-date-fns.bundle.js"></script>
+    <script src="/vendor/chartjs-chart-financial.min.js"></script>
+
+    <style>
+        :root { --gap: 12px; }
+        body { font-family: system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; margin: 24px; }
+        header { display:flex; flex-wrap:wrap; align-items:center; gap: var(--gap); margin-bottom: var(--gap); }
+        select { padding:6px 8px; }
+        .price { font-weight: 700; }
+        .tabs { display:flex; gap:8px; margin: 6px 0 12px; flex-wrap: wrap; }
+        .tab { padding: 6px 10px; border: 1px solid #ddd; border-radius: 8px; cursor: pointer; user-select: none; }
+        .tab.active { background:#111; color:#fff; border-color:#111; }
+        .chart-wrap { max-width: 1100px; height: 480px; }
+        canvas { width: 100%; height: 100%; display: block; }
+        .muted { color:#777; font-size: 12px; }
+        .error { color:#b00020; font-size: 13px; margin-top: 8px; }
+
+        /* 한글 요약 패널 */
+        .panel { max-width: 1100px; border:1px solid #e5e7eb; border-radius:8px; padding:12px; margin-top:12px; }
+        .panel h3 { margin:0 0 8px 0; font-size:16px; }
+        .kv { display:grid; grid-template-columns: 100px 1fr 110px 1fr 110px 1fr; gap:8px 12px; }
+        .kv .k { color:#555; }
+        .kv .v { font-weight:600; }
+        @media (max-width: 720px){
+          .kv { grid-template-columns: 90px 1fr; }
+        }
+
+        /* MA legend dots */
+        .ma-box { display:flex; align-items:center; gap:8px; }
+        .ma-box label { display:flex; align-items:center; gap:4px; font-size: 13px; }
+        .legend-dot { display:inline-block; width:10px; height:10px; border-radius:50%; vertical-align:middle; margin-right:4px; }
+        .dot-ma5 { background:#1e88e5; }
+        .dot-ma20 { background:#8e24aa; }
+        .dot-ma60 { background:#ff8f00; }
+    </style>
+</head>
+<body>
+<header>
+    <h2 style="margin:0;">업비트 KRW 마켓 (서버 집계 SSE)</h2>
+    <label>
+        종목:
+        <select id="sel">
+            <option>KRW-BTC</option>
+            <option>KRW-ETH</option>
+            <option selected>KRW-XRP</option>
+            <option>KRW-SOL</option>
+            <option>KRW-DOGE</option>
+        </select>
+    </label>
+    <span>현재가: <span id="price" class="price">-</span> 원</span>
+    <span class="muted">/api/candles + /api/stream/candle & /api/stream/ticker</span>
+
+    <!-- 이평선 토글 -->
+    <div class="ma-box">
+        <label><span class="legend-dot dot-ma5"></span><input type="checkbox" id="ma5Chk" checked>MA5</label>
+        <label><span class="legend-dot dot-ma20"></span><input type="checkbox" id="ma20Chk" checked>MA20</label>
+        <label><span class="legend-dot dot-ma60"></span><input type="checkbox" id="ma60Chk" checked>MA60</label>
+    </div>
+</header>
+
+<div class="tabs" id="tabs">
+    <div class="tab active" data-frame="1m">1m</div>
+    <div class="tab" data-frame="5m">5m</div>
+    <div class="tab" data-frame="15m">15m</div>
+    <div class="tab" data-frame="1h">1h</div>
+    <div class="tab" data-frame="4h">4h</div>
+    <div class="tab" data-frame="1d">1d</div>
+</div>
+
+<div class="chart-wrap">
+    <canvas id="c"></canvas>
+</div>
+
+<!-- 마지막 캔들 한글 요약 패널 -->
+<div class="panel">
+    <h3>마지막 캔들 요약</h3>
+    <div class="kv" id="last-candle">
+        <div class="k">마켓</div><div class="v" id="lc-market">-</div>
+        <div class="k">주기</div><div class="v" id="lc-frame">-</div>
+        <div class="k">시간</div><div class="v" id="lc-time">-</div>
+        <div class="k">시가</div><div class="v" id="lc-open">-</div>
+        <div class="k">고가</div><div class="v" id="lc-high">-</div>
+        <div class="k">저가</div><div class="v" id="lc-low">-</div>
+        <div class="k">종가</div><div class="v" id="lc-close">-</div>
+        <div class="k">거래량</div><div class="v" id="lc-vol">-</div>
+    </div>
+</div>
+
+<div id="err" class="error" style="display:none;"></div>
+
+<script>
+    // ===== 상태 =====
+    var ctx = document.getElementById('c').getContext('2d');
+    var $err = document.getElementById('err');
+    var chart = null;
+    var currentFrame = '1m';
+    var esCandle = null, esTicker = null;
+
+    // 이평선 데이터셋 참조
+    var ma5Ds = null, ma20Ds = null, ma60Ds = null;
+
+    // ===== 유틸 =====
+    function showErr(msg) {
+      console.error(msg);
+      if (!$err) return;
+      $err.textContent = msg;
+      $err.style.display = 'block';
+      setTimeout(function(){ $err.style.display = 'none'; }, 5000);
+    }
+    function setPrice(v) {
+      var el = document.getElementById('price');
+      if (!el) return;
+      if (typeof v === 'number' && isFinite(v)) el.textContent = Number(v).toLocaleString();
+    }
+
+    // 마지막 캔들 패널 갱신
+    function updateLastCandlePanel(candle, market, frame){
+      if (!candle) return;
+      var n = new Intl.NumberFormat('ko-KR');
+      var nVol = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 8 });
+      var timeStr = new Date(candle.t).toLocaleString('ko-KR', {
+        year:'numeric', month:'2-digit', day:'2-digit',
+        hour:'2-digit', minute:'2-digit', second:'2-digit'
+      });
+      document.getElementById('lc-market').textContent = market || '-';
+      document.getElementById('lc-frame').textContent  = frame || '-';
+      document.getElementById('lc-time').textContent   = timeStr;
+      document.getElementById('lc-open').textContent   = n.format(candle.o) + ' 원';
+      document.getElementById('lc-high').textContent   = n.format(candle.h) + ' 원';
+      document.getElementById('lc-low').textContent    = n.format(candle.l) + ' 원';
+      document.getElementById('lc-close').textContent  = n.format(candle.c) + ' 원';
+      document.getElementById('lc-vol').textContent    = nVol.format(candle.v || 0);
+    }
+
+    // 단순 이동평균(SMA)
+    function buildSMA(candles, period) {
+      var out = [], sum = 0;
+      for (var i = 0; i < candles.length; i++) {
+        var c = candles[i].c; sum += c;
+        if (i >= period) sum -= candles[i - period].c;
+        if (i >= period - 1) out.push({ x: candles[i].x || candles[i].t, y: sum / period });
+      }
+      return out;
+    }
+    function recalcAllMA() {
+      if (!chart) return;
+      var dsCandle = chart.data.datasets[0];
+      var norm = dsCandle.data.map(function(k){ return { t: k.x || k.t, c: k.c }; });
+      if (ma5Ds)  ma5Ds.data  = buildSMA(norm, 5);
+      if (ma20Ds) ma20Ds.data = buildSMA(norm, 20);
+      if (ma60Ds) ma60Ds.data = buildSMA(norm, 60);
+    }
+
+    // 초기 캔들 로드
+    async function loadInitialCandles(market, frame, count) {
+      if (!count) count = 200;
+      var url = '/api/candles?market=' + encodeURIComponent(market) + '&frame=' + frame + '&count=' + count;
+      var res = await fetch(url);
+      if (!res.ok) throw new Error('초기 캔들 로드 실패 (' + res.status + ')');
+      return res.json();
+    }
+
+    // 차트 렌더
+    function renderChart(market, frame, candles) {
+      var data = candles.map(function(k){ return { x:k.t, o:k.o, h:k.h, l:k.l, c:k.c }; });
+
+      if (chart) chart.destroy();
+      chart = new Chart(ctx, {
+        type: 'candlestick',
+        data: { datasets: [
+          { label: market + ' ' + frame, data: data, order: 1 }
+        ]},
+        options: {
+          parsing: false,
+          animation: false,
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            x: { type: 'time', time: { tooltipFormat: 'yyyy-MM-dd HH:mm' } },
+            y: { beginAtZero: false }
+          },
+          plugins: {
+            legend: { display: true, labels: { boxWidth: 12 } },
+            tooltip: { mode: 'nearest', intersect: false }
+          },
+          elements: {
+            candlestick: {
+              borderWidth: 1.2,
+              color: { up: '#26a69a', down: '#ef5350', unchanged: '#90a4ae' }
+            }
+          }
+        }
+      });
+
+      // MA 라인 추가
+      ma5Ds = { type:'line', label:'MA5',  data:[], borderWidth:1.5, borderColor:'#1e88e5', spanGaps:true, tension:0.15, pointRadius:0, order:3 };
+      ma20Ds= { type:'line', label:'MA20', data:[], borderWidth:1.5, borderColor:'#8e24aa', spanGaps:true, tension:0.15, pointRadius:0, order:3 };
+      ma60Ds= { type:'line', label:'MA60', data:[], borderWidth:1.5, borderColor:'#ff8f00', spanGaps:true, tension:0.15, pointRadius:0, order:3 };
+      chart.data.datasets.push(ma5Ds, ma20Ds, ma60Ds);
+      recalcAllMA();
+      ma5Ds.hidden  = !document.getElementById('ma5Chk').checked;
+      ma20Ds.hidden = !document.getElementById('ma20Chk').checked;
+      ma60Ds.hidden = !document.getElementById('ma60Chk').checked;
+
+      chart.update('none');
+    }
+
+    // SSE
+    function startCandleSSE(market, frame) {
+      stopCandleSSE();
+      var url = '/api/stream/candle/' + encodeURIComponent(market) + '/' + frame;
+      esCandle = new EventSource(url);
+      esCandle.onmessage = function (ev) {
+        try {
+          var c = JSON.parse(ev.data);
+          applyLiveCandle(c);
+        } catch (e) { showErr('candle SSE parse error: ' + e.message); }
+      };
+      esCandle.onerror = function () { console.warn('candle SSE disconnected (browser will retry)'); };
+    }
+    function stopCandleSSE(){ if (esCandle) { esCandle.close(); esCandle = null; } }
+
+    function startTickerSSE(market) {
+      stopTickerSSE();
+      var url = '/api/stream/ticker/' + encodeURIComponent(market);
+      esTicker = new EventSource(url);
+      esTicker.onmessage = function (ev) {
+        try {
+          var t = JSON.parse(ev.data);
+          setPrice(t.price);
+        } catch (e) { showErr('ticker SSE parse error: ' + e.message); }
+      };
+      esTicker.onerror = function () { console.warn('ticker SSE disconnected (browser will retry)'); };
+    }
+    function stopTickerSSE(){ if (esTicker) { esTicker.close(); esTicker = null; } }
+
+    // 실시간 반영 + 패널/MA 갱신
+    function applyLiveCandle(candle) {
+      if (!chart) return;
+      var ds = chart.data.datasets[0];
+      var arr = ds.data;
+
+      setPrice(candle.c);
+
+      var last = arr.length ? arr[arr.length - 1] : null;
+      var lastT = last ? (last.x || last.t) : null;
+      if (!last || lastT < candle.t) {
+        arr.push({ x: candle.t, o: candle.o, h: candle.h, l: candle.l, c: candle.c });
+      } else if (lastT === candle.t) {
+        last.o = candle.o; last.h = candle.h; last.l = candle.l; last.c = candle.c;
+      } else {
+        for (var i=0;i<arr.length;i++){
+          var slotT = arr[i].x || arr[i].t;
+          if (slotT === candle.t) {
+            arr[i] = { x:candle.t, o:candle.o, h:candle.h, l:candle.l, c:candle.c };
+            break;
+          }
+        }
+      }
+      if (arr.length > 500) ds.data = arr.slice(-500);
+
+      recalcAllMA();
+      chart.update('none');
+
+      // ★ 패널 갱신
+      updateLastCandlePanel(candle, document.getElementById('sel').value, currentFrame);
+    }
+
+    // 초기 로딩/탭/셀렉트
+    async function reloadAll() {
+      var market = document.getElementById('sel').value;
+      var frame = currentFrame;
+      try {
+        var init = await loadInitialCandles(market, frame, 200);
+        if (!init || !init.length) { showErr('초기 캔들이 비어있습니다. /api/candles 응답 확인'); return; }
+        renderChart(market, frame, init);
+        var last = init[init.length - 1];
+        setPrice(last.c);
+        updateLastCandlePanel(last, market, frame);   // ★ 초기 패널 채움
+        startCandleSSE(market, frame);
+        startTickerSSE(market);
+      } catch (e) { showErr(e.message); }
+    }
+
+    document.getElementById('tabs').addEventListener('click', function (e) {
+      var tab = e.target.closest('.tab');
+      if (!tab) return;
+      var frame = tab.getAttribute('data-frame');
+      if (!frame || frame === currentFrame) return;
+      document.querySelectorAll('.tab').forEach(function(t){ t.classList.remove('active'); });
+      tab.classList.add('active');
+      currentFrame = frame;
+      reloadAll();
+    });
+    document.getElementById('sel').addEventListener('change', reloadAll);
+
+    // MA 토글
+    document.getElementById('ma5Chk').addEventListener('change', function(e){
+      if (ma5Ds) { ma5Ds.hidden = !e.target.checked; chart.update('none'); }
+    });
+    document.getElementById('ma20Chk').addEventListener('change', function(e){
+      if (ma20Ds) { ma20Ds.hidden = !e.target.checked; chart.update('none'); }
+    });
+    document.getElementById('ma60Chk').addEventListener('change', function(e){
+      if (ma60Ds) { ma60Ds.hidden = !e.target.checked; chart.update('none'); }
+    });
+
+    (function init(){ reloadAll(); })();
+</script>
+</body>
+</html>
